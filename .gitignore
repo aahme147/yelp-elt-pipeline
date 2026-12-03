@@ -30,3 +30,13 @@ yelp_feed/
 .vscode/
 zsh/
 !airflow/dbt_profiles/profiles.yml
+
+# AI assistant
+ai/audit_log.jsonl
+.pytest_cache/
+
+ai/.env
+ai/audit_log.jsonl
+ai/eval/results/
+__pycache__/
+*.pyc

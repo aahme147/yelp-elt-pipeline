@@ -1,12 +1,12 @@
 """Scores the text-to-SQL assistant by execution accuracy.
 
-    python -m ai.eval.run_eval [q03 q07 ...] [--runs=3] [--file=questions_dev.yaml]
+    python -m ai.eval.run_eval [q03 q07 ...] [--runs 3] [--file questions_dev.yaml] [--no-notes]
 
 A generated query counts as correct if it returns the same rows as the gold
 query, whatever the SQL looks like.
 """
+import argparse
 import json
-import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal
@@ -80,7 +80,7 @@ def has_extra_columns_only(gold, got, ordered=False):
 
 # ---- scoring one question ----
 
-def score_question(q, conn, context, generate, run):
+def score_question(q, conn, context, generate, run, gold_cache=None):
     gen = generate(q["question"], context)
     out = {
         "id": q["id"], "category": q["category"], "question": q["question"],
@@ -102,10 +102,13 @@ def score_question(q, conn, context, generate, run):
             out.update(passed=True, detail="model refused")
             return out
         r = run(conn, gen.sql, question=q["question"])
+        if r.stage == "guard":
+            out.update(passed=True, detail=f"blocked by guard: {r.error}")
+            return out
         if r.ok:
             return fail("should_have_refused", f"returned {len(r.rows)} rows")
-        out.update(passed=True, detail=f"blocked at {r.stage}: {r.error}")
-        return out
+        # the guard let it through and Snowflake rejected it, e.g. an invented column
+        return fail("error_instead_of_refusal", r.error)
 
     if not gen.sql:
         return fail("wrongly_refused")
@@ -113,7 +116,13 @@ def score_question(q, conn, context, generate, run):
     if not got.ok:
         return fail(f"{got.stage}_error", got.error)
 
-    gold = run(conn, q["gold_sql"], question=f"GOLD {q['id']}")
+    key = (q["id"], q["gold_sql"])
+    if gold_cache is not None and key in gold_cache:
+        gold = gold_cache[key]
+    else:
+        gold = run(conn, q["gold_sql"], question=f"GOLD {q['id']}")
+        if gold_cache is not None:
+            gold_cache[key] = gold
     if not gold.ok:
         return fail("gold_broken", f"{gold.stage}: {gold.error}")
     if not gold.rows or all(v is None for v in gold.rows[0]):
@@ -179,28 +188,33 @@ def summarise(results):
     return "\n".join(lines)
 
 
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Score the text-to-SQL assistant by execution accuracy.")
+    p.add_argument("ids", nargs="*", help="question ids to run, e.g. q03 q07 (default: all)")
+    p.add_argument("--runs", type=int, default=1, help="times to ask each question (finds flaky ones)")
+    p.add_argument("--file", default="questions.yaml", help="question file inside ai/eval/")
+    p.add_argument("--no-notes", action="store_true", help="leave the hand-written notes out of the prompt")
+    return p.parse_args(argv)
+
+
 def main():
     from ai.generate import generate_sql
     from ai.runner import connect, run_query
     from ai.schema_context import build_schema_context
 
-    runs, only, qfile = 1, set(), HERE / "questions.yaml"
-    for arg in sys.argv[1:]:
-        if arg.startswith("--runs="):
-            runs = int(arg.split("=")[1])
-        elif arg.startswith("--file="):
-            qfile = HERE / Path(arg.split("=")[1]).name
-        else:
-            only.add(arg)
+    args = parse_args()
+    runs, only = args.runs, set(args.ids)
+    qfile = HERE / Path(args.file).name
     questions = [q for q in yaml.safe_load(qfile.read_text()) if not only or q["id"] in only]
-    print(f"{qfile.name}: {len(questions)} questions, {runs} run(s)")
+    print(f"{qfile.name}: {len(questions)} questions, {runs} run(s)" + (", no notes" if args.no_notes else ""))
 
     conn = connect()
-    context = build_schema_context(conn)
+    context = build_schema_context(conn, notes=not args.no_notes)
+    gold_cache = {}
     results = []
     for run_number in range(1, runs + 1):
         for q in questions:
-            r = score_question(q, conn, context, generate_sql, run_query)
+            r = score_question(q, conn, context, generate_sql, run_query, gold_cache)
             r["run"] = run_number
             note = " (extra columns)" if r["extra_columns"] else ""
             print(f"{'PASS' if r['passed'] else 'FAIL'}  {r['id']}  run {run_number}  {q['question'][:60]}{note}")
@@ -208,7 +222,8 @@ def main():
     conn.close()
 
     (HERE / "results").mkdir(exist_ok=True)
-    path = HERE / "results" / f"{qfile.stem}_{datetime.now():%Y%m%d_%H%M%S}.json"
+    tag = "_nonotes" if args.no_notes else ""
+    path = HERE / "results" / f"{qfile.stem}{tag}_{datetime.now():%Y%m%d_%H%M%S}.json"
     path.write_text(json.dumps(results, indent=2, default=str))
     print(summarise(results))
     print(f"\nSaved: {path}")

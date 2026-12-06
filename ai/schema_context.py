@@ -38,7 +38,7 @@ def format_columns(rows):
     return "\n".join(f"TABLE {t} ({', '.join(cols)})" for t, cols in sorted(tables.items()))
 
 
-def build_schema_context(conn):
+def build_schema_context(conn, notes=True):
     cur = conn.cursor()
     cur.execute(COLUMNS_SQL)
     rows = cur.fetchall()
@@ -46,7 +46,8 @@ def build_schema_context(conn):
     columns = format_columns(rows)
     if not columns:
         raise RuntimeError("no allowed tables visible in MARTS, check the role's grants")
-    return f"Schema (Snowflake, yelp_db.marts):\n{columns}\n\n{NOTES}"
+    text = f"Schema (Snowflake, yelp_db.marts):\n{columns}"
+    return f"{text}\n\n{NOTES}" if notes else text
 
 
 if __name__ == "__main__":
